@@ -1,7 +1,9 @@
 """
-SCANNER +EV FUTEBOL 2.2
-Modelo híbrido: Poisson (com correção Dixon-Coles) + frequências históricas
-(janelas de 10 e 20 jogos), AGORA combinado com a probabilidade do mercado.
+SCANNER +EV FUTEBOL 2.3
+Modelo: Poisson (correção Dixon-Coles) + frequência de Over, calculado SÓ com os jogos da
+TEMPORADA ATUAL e SEMPRE NO MANDO DA PARTIDA (mandante = seus jogos em casa; visitante =
+seus jogos fora), e INDEPENDENTE das casas de apostas: a probabilidade vem apenas do modelo;
+as odds entram só para calcular o EV.
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ import statistics
 import time
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -36,24 +37,28 @@ except ImportError:
 BRT = timezone(timedelta(hours=-3))
 GEMINI_MODEL = "gemini-2.5-flash"
 
-# --- Filtros de seleção (EV = P_final * odd - 1) ---
-MIN_EV = 0.05                 # EV mínimo de +5% (antes 2%, abaixo do ruído do modelo)
-MIN_EDGE = 0.015              # vantagem mínima de P_final sobre o mercado sem margem (1,5 p.p.)
+# --- Modo de operação ---
+# True  = probabilidade 100% do modelo; odds só para calcular o EV (qualquer casa serve).
+# False = blend com o mercado + filtros entre casas (modo mais conservador da 2.1/2.2).
+MARKET_INDEPENDENT = True
+
+# --- Filtros (EV = P_final * odd - 1) ---
+MIN_EV = 0.05                 # EV mínimo de +5%
 MIN_CONFIDENCE = 50           # índice de consistência mínimo (0-100)
+
+# --- Só usados quando MARKET_INDEPENDENT = False ---
+MIN_EDGE = 0.015              # vantagem mínima de P_final sobre o mercado sem margem
 MIN_BOOKMAKERS_PAIRED = 3     # mínimo de casas com Over e Under pareados
 MAX_ODD_PREMIUM = 0.08        # melhor odd no máx. 8% acima da mediana das casas
-MAX_MODEL_MARKET_GAP = 0.15   # se modelo e mercado divergem > 15 p.p., provável erro do modelo
+MAX_MODEL_MARKET_GAP = 0.15   # modelo e mercado divergindo > 15 p.p. = provável erro do modelo
+W_MODEL = 0.40                # peso do modelo no blend
 
-# --- Blend com o mercado ---
-W_MODEL = 0.40                # peso do modelo; (1 - W_MODEL) vai para o mercado sem margem
-
-# --- Modelo ---
-MIN_SAMPLE_10 = 6
-MIN_SAMPLE_20 = 10
-PRIOR_MATCHES = 5.0           # regularização das médias de gols
-PRIOR_MATCHES_OVER = 8.0      # regularização da taxa de Over (variância diferente)
-WEIGHT_RECENT_10 = 0.60
-WEIGHT_WINDOW_20 = 0.40
+# --- Modelo (temporada atual) ---
+MIN_VENUE_GAMES = 5           # mínimo de jogos NO MANDO da partida (mandante em casa, visitante fora)
+VENUE_FULL_SAMPLE = 8         # jogos no mando para a amostra valer 100% no índice de consistência
+MIN_LEAGUE_SEASON_MATCHES = 30  # abaixo disso, a média da liga usa todo o histórico anterior
+PRIOR_MATCHES = 5.0           # regularização de ataque/defesa para a média da liga (=1.0)
+PRIOR_MATCHES_OVER = 8.0      # regularização da taxa de Over
 WEIGHT_POISSON = 0.65
 WEIGHT_EMPIRICAL = 0.35
 DC_RHO = -0.08                # correção Dixon-Coles (placares 0-0, 1-0, 0-1, 1-1)
@@ -148,8 +153,7 @@ LEAGUES = [
     },
 ]
 
-# Colunas opcionais de odds Over/Under 2.5 nos CSVs do football-data (formato "old").
-# "Abertura" = odds coletadas antes do jogo; "fechamento" = odds de fechamento.
+# Colunas opcionais de odds Over/Under 2.5 nos CSVs do football-data (usadas só no backtest).
 OPEN_ODDS_PAIRS = [("Avg>2.5", "Avg<2.5"), ("B365>2.5", "B365<2.5")]
 CLOSE_ODDS_PAIRS = [("AvgC>2.5", "AvgC<2.5"), ("PC>2.5", "PC<2.5"), ("B365C>2.5", "B365C<2.5")]
 
@@ -185,6 +189,8 @@ ALIASES = {
     "brighton and hove albion": "brighton",
     "leicester city": "leicester",
     "ipswich town": "ipswich",
+    "afc bournemouth": "bournemouth",
+    "leeds united": "leeds",
     # Espanha
     "atletico madrid": "ath madrid",
     "athletic bilbao": "ath bilbao",
@@ -193,6 +199,15 @@ ALIASES = {
     "celta vigo": "celta",
     "rayo vallecano": "vallecano",
     "deportivo alaves": "alaves",
+    "espanyol": "espanol",
+    "rcd espanyol": "espanol",
+    "real oviedo": "oviedo",
+    "elche cf": "elche",
+    "levante ud": "levante",
+    "rcd mallorca": "mallorca",
+    "ca osasuna": "osasuna",
+    "girona fc": "girona",
+    "fc barcelona": "barcelona",
     # Itália
     "inter milan": "inter",
     "ac milan": "milan",
@@ -207,6 +222,17 @@ ALIASES = {
     "vfb stuttgart": "stuttgart",
     "sc freiburg": "freiburg",
     "mainz 05": "mainz",
+    "sc paderborn": "paderborn",
+    "sc paderborn 07": "paderborn",
+    "1 fc koln": "fc koln",
+    "hamburger sv": "hamburg",
+    "1 fc union berlin": "union berlin",
+    "1 fc heidenheim": "heidenheim",
+    "fc st pauli": "st pauli",
+    "fc augsburg": "augsburg",
+    "tsg hoffenheim": "hoffenheim",
+    "vfl wolfsburg": "wolfsburg",
+    "sv werder bremen": "werder bremen",
     # França
     "paris saint germain": "paris sg",
     "paris saint-germain": "paris sg",
@@ -218,7 +244,14 @@ ALIASES = {
     "rc lens": "lens",
     "losc lille": "lille",
     "ogc nice": "nice",
-    # Turquia (nomes do football-data.co.uk). Clubes recém-promovidos podem precisar de ajuste:
+    "angers sco": "angers",
+    "aj auxerre": "auxerre",
+    "le havre ac": "le havre",
+    "fc lorient": "lorient",
+    "fc metz": "metz",
+    "fc nantes": "nantes",
+    "toulouse fc": "toulouse",
+    # Turquia (nomes do football-data.co.uk). Recém-promovidos podem precisar de ajuste:
     # confira o log "Times sem correspondência".
     "istanbul basaksehir": "buyuksehyr",
     "basaksehir": "buyuksehyr",
@@ -227,12 +260,11 @@ ALIASES = {
     "bodrum fk": "bodrum",
     "fenerbahce sk": "fenerbahce",
     "besiktas jk": "besiktas",
-    "eyupspor": "eyupspor",
     "genclerbirligi sk": "genclerbirligi",
-    "adana demirspor": "adana demirspor",
     "corum belediyespor": "corum",
     "amed sk": "amed",
     # Portugal
+    "cs maritimo": "maritimo",
     "sporting cp": "sp lisbon",
     "sporting lisbon": "sp lisbon",
     "sporting clube de portugal": "sp lisbon",
@@ -262,38 +294,6 @@ ALIASES = {
     "boavista fc": "boavista",
     "fc farense": "farense",
     "sc farense": "farense",
-    # Correções vindas do log "Times sem correspondência"
-    "cs maritimo": "maritimo",
-    "espanyol": "espanol",
-    "rcd espanyol": "espanol",
-    "sc paderborn": "paderborn",
-    "sc paderborn 07": "paderborn",
-    # Outros nomes da Odds API que costumam divergir do football-data
-    "1 fc koln": "fc koln",
-    "hamburger sv": "hamburg",
-    "1 fc union berlin": "union berlin",
-    "1 fc heidenheim": "heidenheim",
-    "fc st pauli": "st pauli",
-    "fc augsburg": "augsburg",
-    "tsg hoffenheim": "hoffenheim",
-    "vfl wolfsburg": "wolfsburg",
-    "sv werder bremen": "werder bremen",
-    "real oviedo": "oviedo",
-    "elche cf": "elche",
-    "levante ud": "levante",
-    "rcd mallorca": "mallorca",
-    "ca osasuna": "osasuna",
-    "girona fc": "girona",
-    "fc barcelona": "barcelona",
-    "afc bournemouth": "bournemouth",
-    "leeds united": "leeds",
-    "angers sco": "angers",
-    "aj auxerre": "auxerre",
-    "le havre ac": "le havre",
-    "fc lorient": "lorient",
-    "fc metz": "metz",
-    "fc nantes": "nantes",
-    "toulouse fc": "toulouse",
 }
 
 
@@ -441,7 +441,7 @@ def fetch_odds(api_key: str, league_key: str, start: datetime, end: datetime) ->
 
 
 # =============================================================================
-# ODDS: MELHOR PREÇO, MEDIANA E PROBABILIDADE DE MERCADO SEM MARGEM
+# ODDS: MELHOR PREÇO (e, só como referência, mediana e probabilidade sem margem)
 # =============================================================================
 
 def extract_totals_odds(event: dict) -> dict:
@@ -491,7 +491,6 @@ def extract_totals_odds(event: dict) -> dict:
             inv_under = 1 / book_under
             paired_over_probs.append(inv_over / (inv_over + inv_under))
 
-    # Mediana (robusta a casas com odds fora da curva); under = 1 - over mantém soma = 1.
     market_over = statistics.median(paired_over_probs) if paired_over_probs else None
     market_under = (1 - market_over) if market_over is not None else None
 
@@ -509,19 +508,24 @@ def extract_totals_odds(event: dict) -> dict:
 
 
 # =============================================================================
-# MODELO HÍBRIDO: FREQUÊNCIA EMPÍRICA + POISSON (DIXON-COLES), JANELAS 10 E 20
+# MODELO: TEMPORADA ATUAL (CASA + FORA), POISSON DIXON-COLES + FREQUÊNCIA DE OVER
 # =============================================================================
 
-@dataclass
-class TeamWindowStats:
-    n_home: int
-    n_away: int
-    home_scored: float
-    home_conceded: float
-    away_scored: float
-    away_conceded: float
-    home_over_rate: float
-    away_over_rate: float
+def season_start(kickoff: datetime, calendar_year: bool) -> pd.Timestamp:
+    """Início da temporada atual: 1º de janeiro (BR/MLS) ou 1º de julho (ligas europeias)."""
+    k = kickoff.astimezone(timezone.utc)
+    if calendar_year:
+        return pd.Timestamp(year=k.year, month=1, day=1, tz="UTC")
+    year = k.year if k.month >= 7 else k.year - 1
+    return pd.Timestamp(year=year, month=7, day=1, tz="UTC")
+
+
+def season_games(history: pd.DataFrame, kickoff: datetime, calendar_year: bool) -> pd.DataFrame:
+    """Jogos da liga na temporada atual, anteriores ao jogo analisado."""
+    return history[
+        (history["date"] >= season_start(kickoff, calendar_year))
+        & (history["date"] < pd.Timestamp(kickoff))
+    ]
 
 
 def poisson_pmf(k: int, lam: float) -> float:
@@ -572,89 +576,32 @@ def shrink_mean(sample_mean: float, n: int, prior_mean: float, prior_n: float = 
     return (sample_mean * n + prior_mean * prior_n) / (n + prior_n)
 
 
-def get_team_window_stats(
-    history: pd.DataFrame,
-    home_team: str,
-    away_team: str,
-    window: int,
-    baselines: dict,
-) -> Optional[tuple[TeamWindowStats, float, float]]:
-    home_matches = history[history["home"] == home_team].tail(window)
-    away_matches = history[history["away"] == away_team].tail(window)
+def team_ratings(season: pd.DataFrame, team: str, venue: str, baselines: dict) -> Optional[dict]:
+    """
+    Força de ataque/defesa do time usando só os jogos da temporada atual NO MANDO indicado
+    ("home" = jogos em casa; "away" = jogos fora). Gols divididos pela média da liga
+    para o mando correspondente (1.0 = time médio), com regularização para 1.0.
+    """
+    if venue == "home":
+        games = season[season["home"] == team]
+        scored = games["home_goals"] / baselines["home_goals"]
+        conceded = games["away_goals"] / baselines["away_goals"]
+    else:
+        games = season[season["away"] == team]
+        scored = games["away_goals"] / baselines["away_goals"]
+        conceded = games["home_goals"] / baselines["home_goals"]
 
-    n_home = len(home_matches)
-    n_away = len(away_matches)
-    min_required = MIN_SAMPLE_10 if window == 10 else MIN_SAMPLE_20
-    if n_home < min_required or n_away < min_required:
+    n = len(games)
+    if n < MIN_VENUE_GAMES:
         return None
 
-    home_scored = shrink_mean(
-        float(home_matches["home_goals"].mean()), n_home, baselines["home_goals"]
-    )
-    home_conceded = shrink_mean(
-        float(home_matches["away_goals"].mean()), n_home, baselines["away_goals"]
-    )
-    away_scored = shrink_mean(
-        float(away_matches["away_goals"].mean()), n_away, baselines["away_goals"]
-    )
-    away_conceded = shrink_mean(
-        float(away_matches["home_goals"].mean()), n_away, baselines["home_goals"]
-    )
-
-    home_over = shrink_mean(
-        float(home_matches["over25"].mean()), n_home, baselines["over_rate"], PRIOR_MATCHES_OVER
-    )
-    away_over = shrink_mean(
-        float(away_matches["over25"].mean()), n_away, baselines["over_rate"], PRIOR_MATCHES_OVER
-    )
-
-    stats = TeamWindowStats(
-        n_home=n_home,
-        n_away=n_away,
-        home_scored=home_scored,
-        home_conceded=home_conceded,
-        away_scored=away_scored,
-        away_conceded=away_conceded,
-        home_over_rate=home_over,
-        away_over_rate=away_over,
-    )
-
-    # Forças relativas à média da liga (ataque x defesa adversária)
-    lambda_home = max(0.05, (home_scored * away_conceded) / baselines["home_goals"])
-    lambda_away = max(0.05, (away_scored * home_conceded) / baselines["away_goals"])
-    return stats, lambda_home, lambda_away
-
-
-def estimate_window(
-    history: pd.DataFrame,
-    home_team: str,
-    away_team: str,
-    window: int,
-) -> Optional[dict]:
-    if len(history) < 20:
-        return None
-    baselines = league_baselines(history)
-    result = get_team_window_stats(history, home_team, away_team, window, baselines)
-    if result is None:
-        return None
-
-    stats, lambda_home, lambda_away = result
-    p_under_poisson = poisson_total_under25(lambda_home, lambda_away)
-    p_over_poisson = 1 - p_under_poisson
-
-    p_over_empirical = (stats.home_over_rate + stats.away_over_rate) / 2
-    p_over = WEIGHT_POISSON * p_over_poisson + WEIGHT_EMPIRICAL * p_over_empirical
-    p_over = min(0.99, max(0.01, p_over))
     return {
-        "p_over": p_over,
-        "p_under": 1 - p_over,
-        "lambda_home": lambda_home,
-        "lambda_away": lambda_away,
-        "total_lambda": lambda_home + lambda_away,
-        "n_home": stats.n_home,
-        "n_away": stats.n_away,
-        "p_over_poisson": p_over_poisson,
-        "p_over_empirical": p_over_empirical,
+        "n": n,
+        "attack": shrink_mean(float(scored.mean()), n, 1.0),
+        "defense": shrink_mean(float(conceded.mean()), n, 1.0),
+        "over_rate": shrink_mean(
+            float(games["over25"].mean()), n, baselines["over_rate"], PRIOR_MATCHES_OVER
+        ),
     }
 
 
@@ -663,9 +610,10 @@ def estimate_match_probability(
     home_team: str,
     away_team: str,
     kickoff: datetime,
+    calendar_year: bool = False,
     prefiltered: bool = False,
 ) -> Optional[dict]:
-    """Probabilidade do modelo puro (sem mercado). `prefiltered=True` pula o filtro de data."""
+    """Probabilidade do modelo puro (sem mercado): jogos da temporada atual, no mando da partida."""
     if prefiltered:
         history = all_history
     else:
@@ -673,31 +621,26 @@ def estimate_match_probability(
     if len(history) < 30:
         return None
 
-    result10 = estimate_window(history, home_team, away_team, 10)
-    result20 = estimate_window(history, home_team, away_team, 20)
+    season = season_games(history, kickoff, calendar_year)
+    # Média da liga: temporada atual; no início do campeonato (poucos jogos), todo o histórico anterior.
+    baselines = league_baselines(season if len(season) >= MIN_LEAGUE_SEASON_MATCHES else history)
 
-    if result10 is None and result20 is None:
+    home = team_ratings(season, home_team, "home", baselines)   # mandante: jogos em casa
+    away = team_ratings(season, away_team, "away", baselines)   # visitante: jogos fora
+    if home is None or away is None:
         return None
-    if result10 is None:
-        result10 = result20
-        weight10, weight20 = 0.0, 1.0
-    elif result20 is None:
-        result20 = result10
-        weight10, weight20 = 1.0, 0.0
-    else:
-        weight10, weight20 = WEIGHT_RECENT_10, WEIGHT_WINDOW_20
 
-    p_over = weight10 * result10["p_over"] + weight20 * result20["p_over"]
-    lambda_home = weight10 * result10["lambda_home"] + weight20 * result20["lambda_home"]
-    lambda_away = weight10 * result10["lambda_away"] + weight20 * result20["lambda_away"]
+    lambda_home = max(0.05, baselines["home_goals"] * home["attack"] * away["defense"])
+    lambda_away = max(0.05, baselines["away_goals"] * away["attack"] * home["defense"])
 
-    # Tamanho efetivo da amostra = maior janela disponível (a de 20 jogos).
-    # (Na 2.0 usava-se o mínimo entre janelas, o que travava o índice em ~67.)
-    n_home = max(result10["n_home"], result20["n_home"])
-    n_away = max(result10["n_away"], result20["n_away"])
-    divergence = abs(result10["p_over"] - result20["p_over"])
+    p_over_poisson = 1 - poisson_total_under25(lambda_home, lambda_away)
+    p_over_empirical = (home["over_rate"] + away["over_rate"]) / 2
+    p_over = WEIGHT_POISSON * p_over_poisson + WEIGHT_EMPIRICAL * p_over_empirical
+    p_over = min(0.99, max(0.01, p_over))
 
-    sample_score = min(1.0, min(n_home, n_away) / 20)
+    # Consistência: amostra no mando x concordância entre Poisson e frequência de Over.
+    divergence = abs(p_over_poisson - p_over_empirical)
+    sample_score = min(1.0, min(home["n"], away["n"]) / VENUE_FULL_SAMPLE)
     agreement_score = max(0.0, 1 - divergence)
     confidence_index = round(100 * sample_score * agreement_score, 1)
 
@@ -707,13 +650,72 @@ def estimate_match_probability(
         "lambda_home": lambda_home,
         "lambda_away": lambda_away,
         "total_lambda": lambda_home + lambda_away,
-        "p_over_10": result10["p_over"],
-        "p_over_20": result20["p_over"],
-        "n_home": n_home,
-        "n_away": n_away,
-        "divergence_10_20_pp": divergence * 100,
+        "p_over_poisson": p_over_poisson,
+        "p_over_empirical": p_over_empirical,
+        "n_home": home["n"],
+        "n_away": away["n"],
+        "divergence_pp": divergence * 100,
         "confidence_index": confidence_index,
     }
+
+
+# =============================================================================
+# RESUMO DA TEMPORADA (EXIBIÇÃO NO RELATÓRIO)
+# =============================================================================
+
+def team_season_summary(
+    history: pd.DataFrame, team: str, venue: str, kickoff: datetime, calendar_year: bool
+) -> Optional[dict]:
+    """Resumo da temporada atual só no mando da partida (venue = 'home' ou 'away')."""
+    season = season_games(history, kickoff, calendar_year)
+    if venue == "home":
+        games = season[season["home"] == team]
+        goals_for, goals_against = games["home_goals"], games["away_goals"]
+    else:
+        games = season[season["away"] == team]
+        goals_for, goals_against = games["away_goals"], games["home_goals"]
+    if games.empty:
+        return None
+    form = "".join(
+        "V" if gf > ga else "E" if gf == ga else "D"
+        for gf, ga in zip(goals_for.tail(5), goals_against.tail(5))
+    )
+    return {
+        "n": len(games),
+        "over_rate": float(games["over25"].mean()),
+        "gf": float(goals_for.mean()),
+        "ga": float(goals_against.mean()),
+        "form5": form,
+    }
+
+
+def season_summary_fields(
+    history: pd.DataFrame, team: str, side: str, kickoff: datetime, calendar_year: bool
+) -> dict:
+    """side = 'home' (mandante, jogos em casa) ou 'away' (visitante, jogos fora)."""
+    info = team_season_summary(history, team, side, kickoff, calendar_year)
+    return {
+        f"{side}_season_n": info["n"] if info else 0,
+        f"{side}_season_over": info["over_rate"] if info else float("nan"),
+        f"{side}_season_gf": info["gf"] if info else float("nan"),
+        f"{side}_season_ga": info["ga"] if info else float("nan"),
+        f"{side}_season_form5": info["form5"] if info else "",
+    }
+
+
+def format_history_block(row: Any) -> str:
+    lines = []
+    for side, label in (("home", "em casa"), ("away", "fora")):
+        n = row.get(f"{side}_season_n", 0)
+        if n is None or pd.isna(n) or int(n) == 0:
+            continue
+        lines.append(
+            f"📈 {html.escape(str(row[side]))} · {label} na temporada ({int(n)}j): "
+            f"Over {row[f'{side}_season_over']:.0%} | "
+            f"{row[f'{side}_season_gf']:.1f}x{row[f'{side}_season_ga']:.1f} gols/jogo | "
+            f"últ.5 {label} <code>{row[f'{side}_season_form5']}</code>"
+        )
+    return ("\n" + "\n".join(lines)) if lines else ""
 
 
 # =============================================================================
@@ -726,21 +728,29 @@ SIDES = (
 )
 
 
+def model_weight() -> float:
+    """Peso do modelo na probabilidade final (1.0 = independente das casas)."""
+    return 1.0 if MARKET_INDEPENDENT else W_MODEL
+
+
 def select_opportunity(
     model: dict,
     odds: dict,
     check_books: bool = True,
 ) -> tuple[Optional[dict], str]:
     """
-    Aplica blend modelo x mercado e todos os filtros.
+    Escolhe o melhor lado (Over/Under 2.5) e aplica os filtros.
+    - MARKET_INDEPENDENT=True: P_final = P_modelo; só exige uma odd e EV >= MIN_EV
+      (melhor odd de qualquer casa). Mercado sem margem e mediana viram apenas referência.
+    - MARKET_INDEPENDENT=False: blend com o mercado + filtros entre casas.
     Retorna (melhor candidato ou None, motivo do descarte).
-    `check_books=False` desliga as checagens que dependem de várias casas (backtest).
     """
     if model["confidence_index"] < MIN_CONFIDENCE:
         return None, "baixa_confianca"
 
+    independent = MARKET_INDEPENDENT
     paired = odds.get("bookmakers_paired")
-    if check_books and (paired or 0) < MIN_BOOKMAKERS_PAIRED:
+    if not independent and check_books and (paired or 0) < MIN_BOOKMAKERS_PAIRED:
         return None, "poucas_casas"
 
     valid: list[dict] = []
@@ -748,29 +758,30 @@ def select_opportunity(
 
     for market, prob_key, odd_key, bookie_key, market_prob_key, median_key in SIDES:
         odd = odds.get(odd_key)
-        market_prob = odds.get(market_prob_key)
-        if odd is None or market_prob is None or odd <= 1:
+        market_prob = odds.get(market_prob_key)  # pode ser None (só referência no modo independente)
+        if odd is None or odd <= 1 or (not independent and market_prob is None):
             rejected.append((-math.inf, "sem_odds"))
             continue
 
         p_model = model[prob_key]
-        raw_edge = p_model - market_prob
-
-        if abs(raw_edge) > MAX_MODEL_MARKET_GAP:
-            rejected.append((raw_edge, "modelo_vs_mercado"))
-            continue
+        raw_edge = p_model - (market_prob if market_prob is not None else 1 / odd)
 
         median_odd = odds.get(median_key)
         premium = (odd / median_odd - 1) if median_odd else None
-        if check_books and premium is not None and premium > MAX_ODD_PREMIUM:
-            rejected.append((raw_edge, "odd_outlier"))
-            continue
 
-        p_final = W_MODEL * p_model + (1 - W_MODEL) * market_prob
+        if not independent:
+            if abs(raw_edge) > MAX_MODEL_MARKET_GAP:
+                rejected.append((raw_edge, "modelo_vs_mercado"))
+                continue
+            if check_books and premium is not None and premium > MAX_ODD_PREMIUM:
+                rejected.append((raw_edge, "odd_outlier"))
+                continue
+
+        p_final = model_weight() * p_model + (1 - model_weight()) * (market_prob or 0.0)
         ev = p_final * odd - 1
-        edge = p_final - market_prob
+        edge = (p_final - market_prob) if market_prob is not None else None
 
-        if edge < MIN_EDGE:
+        if not independent and (edge is None or edge < MIN_EDGE):
             rejected.append((raw_edge, "edge_baixo"))
             continue
         if ev < MIN_EV:
@@ -804,86 +815,8 @@ def select_opportunity(
 # ANÁLISE DE EVENTOS E SCANNER
 # =============================================================================
 
-HISTORY_WINDOWS = (10, 20)
-
-
-def season_start(kickoff: datetime, calendar_year: bool) -> pd.Timestamp:
-    """Início da temporada atual: 1º de janeiro (BR/MLS) ou 1º de julho (ligas europeias)."""
-    k = kickoff.astimezone(timezone.utc)
-    if calendar_year:
-        return pd.Timestamp(year=k.year, month=1, day=1, tz="UTC")
-    year = k.year if k.month >= 7 else k.year - 1
-    return pd.Timestamp(year=year, month=7, day=1, tz="UTC")
-
-
-def team_season_history(
-    history: pd.DataFrame,
-    team: str,
-    kickoff: datetime,
-    calendar_year: bool,
-    window: int,
-) -> Optional[dict]:
-    """Últimos `window` jogos do time (casa + fora) dentro da temporada atual, antes do jogo."""
-    mask = (
-        ((history["home"] == team) | (history["away"] == team))
-        & (history["date"] < pd.Timestamp(kickoff))
-        & (history["date"] >= season_start(kickoff, calendar_year))
-    )
-    games = history[mask].tail(window)
-    if games.empty:
-        return None
-    is_home = games["home"] == team
-    goals_for = games["home_goals"].where(is_home, games["away_goals"])
-    goals_against = games["away_goals"].where(is_home, games["home_goals"])
-    form = "".join(
-        "V" if gf > ga else "E" if gf == ga else "D"
-        for gf, ga in zip(goals_for, goals_against)
-    )
-    return {
-        "n": len(games),
-        "over_rate": float(games["over25"].mean()),
-        "gf": float(goals_for.mean()),
-        "ga": float(goals_against.mean()),
-        "form": form,
-    }
-
-
-def season_history_fields(
-    history: pd.DataFrame,
-    team: str,
-    side: str,
-    kickoff: datetime,
-    calendar_year: bool,
-) -> dict:
-    fields: dict = {}
-    for window in HISTORY_WINDOWS:
-        info = team_season_history(history, team, kickoff, calendar_year, window)
-        fields[f"{side}_n_{window}"] = info["n"] if info else 0
-        fields[f"{side}_over_{window}"] = info["over_rate"] if info else float("nan")
-        fields[f"{side}_gf_{window}"] = info["gf"] if info else float("nan")
-        fields[f"{side}_ga_{window}"] = info["ga"] if info else float("nan")
-        fields[f"{side}_form_{window}"] = info["form"] if info else ""
-    return fields
-
-
-def format_history_block(row: Any) -> str:
-    """Linhas do Telegram com o histórico (últimos 10 e 20 jogos da temporada atual)."""
-    lines = []
-    for side in ("home", "away"):
-        name = html.escape(str(row[side]))
-        for window in HISTORY_WINDOWS:
-            n = row.get(f"{side}_n_{window}", 0)
-            if n is None or pd.isna(n) or int(n) == 0:
-                continue
-            n = int(n)
-            sample = f" ({n}j)" if n < window else ""
-            lines.append(
-                f"📈 {name} · últ.{window}{sample}: "
-                f"Over {row[f'{side}_over_{window}']:.0%} | "
-                f"{row[f'{side}_gf_{window}']:.1f}x{row[f'{side}_ga_{window}']:.1f} gols | "
-                f"<code>{row[f'{side}_form_{window}']}</code>"
-            )
-    return ("\n" + "\n".join(lines)) if lines else ""
+def nan_if_none(value: Any) -> float:
+    return float("nan") if value is None else value
 
 
 def analyze_event(
@@ -900,12 +833,12 @@ def analyze_event(
     kickoff = datetime.fromisoformat(event["commence_time"].replace("Z", "+00:00"))
     kickoff_brt = kickoff.astimezone(BRT)
 
-    model = estimate_match_probability(history, home, away, kickoff)
+    model = estimate_match_probability(history, home, away, kickoff, calendar_year)
     if model is None:
         known = set(history["home"]) | set(history["away"])
         if home not in known or away not in known:
             return None, "time_sem_historico"      # nome não casou com o CSV (ajustar ALIASES)
-        return None, "amostra_insuficiente"        # time existe, mas com poucos jogos em casa/fora
+        return None, "amostra_insuficiente"        # menos de MIN_VENUE_GAMES jogos no mando da partida
 
     odds = extract_totals_odds(event)
     best, reason = select_opportunity(model, odds, check_books=True)
@@ -923,25 +856,25 @@ def analyze_event(
         "bookie": best["bookie"],
         "model_probability": best["model_probability"],
         "final_probability": best["final_probability"],
-        "market_probability_novig": best["market_probability"],
+        "market_probability_novig": nan_if_none(best["market_probability"]),
         "fair_odd": best["fair_odd"],
-        "edge_pp": best["edge_pp"] * 100,
+        "edge_pp": nan_if_none(best["edge_pp"] * 100 if best["edge_pp"] is not None else None),
         "ev_pct": best["ev"] * 100,
-        "odd_premium_pct": best["odd_premium_pct"],
+        "odd_premium_pct": nan_if_none(best["odd_premium_pct"]),
         "quarter_kelly_pct": best["quarter_kelly_pct"],
         "lambda_home": model["lambda_home"],
         "lambda_away": model["lambda_away"],
         "projected_goals": model["total_lambda"],
-        "prob_over_10": model["p_over_10"],
-        "prob_over_20": model["p_over_20"],
+        "prob_over_poisson": model["p_over_poisson"],
+        "prob_over_empirical": model["p_over_empirical"],
         "sample_home": model["n_home"],
         "sample_away": model["n_away"],
-        "divergence_10_20_pp": model["divergence_10_20_pp"],
+        "divergence_pp": model["divergence_pp"],
         "confidence_index": model["confidence_index"],
         "paired_bookmakers": odds["bookmakers_paired"],
     }
-    row.update(season_history_fields(history, home, "home", kickoff, calendar_year))
-    row.update(season_history_fields(history, away, "away", kickoff, calendar_year))
+    row.update(season_summary_fields(history, home, "home", kickoff, calendar_year))
+    row.update(season_summary_fields(history, away, "away", kickoff, calendar_year))
     return row, "ok"
 
 
@@ -1043,12 +976,14 @@ def clip_prob(p: float) -> float:
     return min(0.999, max(0.001, float(p)))
 
 
-def backtest_league(history: pd.DataFrame, league_name: str) -> tuple[dict, list[dict]]:
+def backtest_league(
+    history: pd.DataFrame, league_name: str, calendar_year: bool = False
+) -> tuple[dict, list[dict]]:
     """
-    Compara, para cada jogo (usando só dados anteriores):
-      - modelo puro, baseline (taxa de Over da liga) e, quando há odds no CSV, mercado e blend;
-      - apostas simuladas com as MESMAS regras do scanner (menos as checagens entre casas),
-        ao preço de abertura (média das casas), medindo ROI e CLV contra o fechamento.
+    Para cada jogo (usando só dados anteriores e só a temporada daquele jogo):
+      - compara modelo puro, baseline (taxa de Over da liga) e, quando há odds no CSV, o mercado;
+      - simula apostas com as MESMAS regras do scanner, ao preço médio de abertura do CSV,
+        medindo ROI e CLV contra o fechamento.
     """
     data = history.sort_values("date").reset_index(drop=True)
     date_ns = data["date"].astype("int64").to_numpy()  # só para searchsorted (evita O(n²))
@@ -1065,7 +1000,8 @@ def backtest_league(history: pd.DataFrame, league_name: str) -> tuple[dict, list
             continue
 
         estimate = estimate_match_probability(
-            prior, match["home"], match["away"], match["date"], prefiltered=True
+            prior, match["home"], match["away"], match["date"],
+            calendar_year=calendar_year, prefiltered=True,
         )
         if estimate is None:
             continue
@@ -1085,7 +1021,8 @@ def backtest_league(history: pd.DataFrame, league_name: str) -> tuple[dict, list
         }
 
         if market_open is not None:
-            record["p_blend"] = clip_prob(W_MODEL * p_model + (1 - W_MODEL) * market_open)
+            w = model_weight()
+            record["p_blend"] = clip_prob(w * p_model + (1 - w) * market_open)
             odds = {
                 "odd_over": float(match["open_over"]),
                 "odd_under": float(match["open_under"]),
@@ -1147,21 +1084,22 @@ def backtest_league(history: pd.DataFrame, league_name: str) -> tuple[dict, list
     with_market = pred[pred["p_market"].notna()]
     summary["n_with_market"] = len(with_market)
     if len(with_market) >= 20:
-        # Todos os modelos avaliados NO MESMO subconjunto de jogos (comparação justa).
+        # Todos avaliados NO MESMO subconjunto de jogos (comparação justa).
         def brier(col: str) -> float:
             return float(((with_market[col] - with_market["actual"]) ** 2).mean())
 
         summary["mkt_brier_baseline"] = brier("p_baseline")
         summary["mkt_brier_model"] = brier("p_model")
         summary["mkt_brier_market"] = brier("p_market")
-        summary["mkt_brier_blend"] = brier("p_blend")
 
     if bets:
         bets_df = pd.DataFrame(bets)
         summary["n_bets"] = len(bets_df)
         summary["hit_rate"] = float(bets_df["won"].mean())
         summary["roi_pct"] = float(bets_df["profit"].mean() * 100)
-        summary["avg_clv_pct"] = float(bets_df["clv_pct"].mean()) if bets_df["clv_pct"].notna().any() else float("nan")
+        summary["avg_clv_pct"] = (
+            float(bets_df["clv_pct"].mean()) if bets_df["clv_pct"].notna().any() else float("nan")
+        )
     else:
         summary["n_bets"] = 0
 
@@ -1176,7 +1114,9 @@ def run_backtests() -> tuple[pd.DataFrame, pd.DataFrame]:
             continue
         try:
             history = load_league_csvs(league["csv_urls"], league["format"])
-            summary, bets = backtest_league(history, league["name"])
+            summary, bets = backtest_league(
+                history, league["name"], league.get("calendar_year", False)
+            )
             summaries.append(summary)
             all_bets.extend(bets)
         except Exception as exc:
@@ -1192,8 +1132,9 @@ def print_backtest_report(summary: pd.DataFrame, bets: pd.DataFrame) -> None:
     print(
         "\nComo ler:\n"
         "  • skill_vs_baseline > 0  → o modelo puro bate 'prever a taxa de Over da liga'.\n"
-        "  • mkt_brier_blend < mkt_brier_market → o blend agrega informação sobre o mercado.\n"
-        "  • mkt_brier_market < mkt_brier_model → o mercado sozinho é melhor que o modelo puro (comum).\n"
+        "  • mkt_brier_model < mkt_brier_market → o modelo supera o mercado (raro; confirme em amostra grande).\n"
+        "  • mkt_brier_market < mkt_brier_model → o mercado sozinho é melhor que o modelo (comum). Em modo\n"
+        "    independente (MARKET_INDEPENDENT=True), isso indica que muitos 'EVs' do scanner serão erro do modelo.\n"
         "  • avg_clv_pct > 0 de forma consistente é o melhor sinal de edge real; ROI com poucas\n"
         "    apostas é dominado por sorte (centenas de apostas são necessárias).\n"
         "  • Apostas simuladas ao preço MÉDIO de abertura (sem line shopping), de forma conservadora.\n"
@@ -1243,7 +1184,7 @@ def gemini_commentary(df: pd.DataFrame, api_key: str) -> str:
     view = df.head(10)[[
         "fixture", "market", "odd", "model_probability", "final_probability",
         "market_probability_novig", "ev_pct", "projected_goals",
-        "confidence_index", "divergence_10_20_pp"
+        "confidence_index", "divergence_pp", "sample_home", "sample_away"
     ]].to_string(index=False)
 
     prompt = f"""
@@ -1251,7 +1192,8 @@ Você é um revisor de um relatório estatístico de futebol.
 Não invente informações, escalações, notícias ou estatísticas externas.
 Não trate EV estimado como lucro garantido.
 Aponte divergências e limitações da amostra. Não recomende aumentar apostas.
-A coluna final_probability já combina modelo e mercado; model_probability é o modelo puro.
+As probabilidades vêm só de um modelo calculado com os jogos da temporada atual;
+market_probability_novig (quando existe) é apenas referência. Desconfie de EV muito alto.
 Escreva em texto simples com tópicos iniciados por "• " em português, sem usar asteriscos (**) ou cerquilhas (#).
 
 {view}
@@ -1266,40 +1208,55 @@ def build_telegram_message(
     target_date: str,
     diagnostics: Optional[dict] = None,
 ) -> str:
+    mode = "modelo puro" if MARKET_INDEPENDENT else "modelo + mercado"
     header = (
-        f"⚽ <b>SCANNER +EV 2.2 — {target_date}</b>\n"
-        f"<i>{len(df)} oportunidade(s) filtrada(s) de {total_events} evento(s) retornado(s)</i>"
+        f"⚽ <b>SCANNER +EV 2.3 — {target_date}</b>\n"
+        f"<i>{len(df)} oportunidade(s) filtrada(s) de {total_events} evento(s) retornado(s) • {mode}</i>"
     )
     blocks = [header]
 
     if df.empty:
-        blocks.append("📭 Nenhuma oportunidade passou pelos filtros de EV, edge e consistência.")
+        blocks.append("📭 Nenhuma oportunidade passou pelos filtros de EV e consistência.")
     else:
         for _, row in df.head(15).iterrows():
+            market_prob = row.get("market_probability_novig")
+            edge = row.get("edge_pp")
             premium = row.get("odd_premium_pct")
-            premium_txt = f" | Odd vs mediana: {premium:+.1f}%" if pd.notna(premium) else ""
+
+            if MARKET_INDEPENDENT:
+                ref = f" | Mercado s/margem (ref.): {market_prob:.1%}" if pd.notna(market_prob) else ""
+                prob_line = f"📊 Prob. modelo: <b>{row['final_probability']:.1%}</b>{ref}"
+            else:
+                prob_line = (
+                    f"📊 Prob. final: <b>{row['final_probability']:.1%}</b> "
+                    f"(modelo {row['model_probability']:.1%} | mercado s/margem {market_prob:.1%})"
+                )
+
+            extras = []
+            if pd.notna(edge):
+                extras.append(f"Edge vs mercado: {edge:+.1f} p.p.")
+            extras.append(f"Odd justa: {row['fair_odd']:.2f}")
+            if pd.notna(premium):
+                extras.append(f"Odd vs mediana: {premium:+.1f}%")
+
             blocks.append(
                 f"🏟️ <b>{html.escape(row['fixture'])}</b>\n"
                 f"🏆 {html.escape(row['league'])} • ⏰ <code>{row['kickoff_brt']}</code>\n"
                 f"🎯 {html.escape(row['market'])} @ <b>{row['odd']:.2f}</b> ({html.escape(row['bookie'])})\n"
-                f"📊 Prob. final: <b>{row['final_probability']:.1%}</b> "
-                f"(modelo {row['model_probability']:.1%} | mercado s/margem {row['market_probability_novig']:.1%})\n"
-                f"💹 EV: <b>{row['ev_pct']:+.1f}%</b> | "
-                f"Edge: {row['edge_pp']:+.1f} p.p. | Odd justa: {row['fair_odd']:.2f}{premium_txt}\n"
+                f"{prob_line}\n"
+                f"💹 EV: <b>{row['ev_pct']:+.1f}%</b> | " + " | ".join(extras) + "\n"
                 f"⚽ Gols projetados: {row['projected_goals']:.2f} "
                 f"({row['lambda_home']:.2f} x {row['lambda_away']:.2f}) | "
                 f"Kelly 1/4: <b>{row['quarter_kelly_pct']:.2f}%</b>\n"
-                f"🧪 Amostra: {row['sample_home']} casa / {row['sample_away']} fora | "
+                f"🧪 Amostra na temporada: {row['sample_home']}j do mandante em casa / {row['sample_away']}j do visitante fora | "
                 f"Consistência: {row['confidence_index']:.0f}/100 | "
-                f"Div. 10/20: {row['divergence_10_20_pp']:.1f} p.p. | "
-                f"Casas: {row['paired_bookmakers']}"
+                f"Div. Poisson/freq.: {row['divergence_pp']:.1f} p.p."
                 + format_history_block(row)
             )
 
-    if not df.empty:
         blocks.append(
-            "📈 <i>Histórico: temporada atual, jogos em casa e fora. Forma V/E/D com o jogo "
-            "mais recente à direita. Over = 3+ gols.</i>"
+            "📈 <i>Temporada atual, só jogos no mando da partida (mandante em casa, visitante fora). "
+            "Forma V/E/D com o jogo mais recente à direita. Over = 3+ gols.</i>"
         )
 
     if diagnostics:
@@ -1328,16 +1285,16 @@ def main() -> None:
     if os.getenv("RUN_BACKTEST", "false").lower() == "true":
         summary, bets = run_backtests()
         if not summary.empty:
-            summary.to_csv("backtest_scanner_v2_2.csv", index=False)
+            summary.to_csv("backtest_scanner_v2_3.csv", index=False)
             if not bets.empty:
-                bets.to_csv("backtest_scanner_v2_2_apostas.csv", index=False)
+                bets.to_csv("backtest_scanner_v2_3_apostas.csv", index=False)
             print_backtest_report(summary, bets)
 
     _, _, target_date = tomorrow_window_brt()
     df, total_events, diagnostics = scan_tomorrow(odds_key)
 
     if not df.empty:
-        df.to_csv("scanner_v2_2_oportunidades.csv", index=False)
+        df.to_csv("scanner_v2_3_oportunidades.csv", index=False)
 
     message = build_telegram_message(df, total_events, target_date, diagnostics)
 
