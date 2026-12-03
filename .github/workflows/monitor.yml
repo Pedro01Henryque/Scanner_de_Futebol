@@ -3,7 +3,7 @@ name: Scanner Diário de Futebol (+EV e Tendências)
 on:
   schedule:
     # 11:00 UTC = 08:00 Horário de Brasília (UTC-3)
-    - cron: '0 11 * * *'
+    - cron: '23 12 * * *'
   workflow_dispatch:
 
 jobs:
