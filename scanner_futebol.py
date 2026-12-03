@@ -2,11 +2,11 @@
 SCANNER +EV FUTEBOL 2.2
 Modelo híbrido: Poisson (com correção Dixon-Coles) + frequências históricas
 (janelas de 10 e 20 jogos), AGORA combinado com a probabilidade do mercado.
-
 """
 
 from __future__ import annotations
 
+import difflib
 import html
 import math
 import os
@@ -262,6 +262,38 @@ ALIASES = {
     "boavista fc": "boavista",
     "fc farense": "farense",
     "sc farense": "farense",
+    # Correções vindas do log "Times sem correspondência"
+    "cs maritimo": "maritimo",
+    "espanyol": "espanol",
+    "rcd espanyol": "espanol",
+    "sc paderborn": "paderborn",
+    "sc paderborn 07": "paderborn",
+    # Outros nomes da Odds API que costumam divergir do football-data
+    "1 fc koln": "fc koln",
+    "hamburger sv": "hamburg",
+    "1 fc union berlin": "union berlin",
+    "1 fc heidenheim": "heidenheim",
+    "fc st pauli": "st pauli",
+    "fc augsburg": "augsburg",
+    "tsg hoffenheim": "hoffenheim",
+    "vfl wolfsburg": "wolfsburg",
+    "sv werder bremen": "werder bremen",
+    "real oviedo": "oviedo",
+    "elche cf": "elche",
+    "levante ud": "levante",
+    "rcd mallorca": "mallorca",
+    "ca osasuna": "osasuna",
+    "girona fc": "girona",
+    "fc barcelona": "barcelona",
+    "afc bournemouth": "bournemouth",
+    "leeds united": "leeds",
+    "angers sco": "angers",
+    "aj auxerre": "auxerre",
+    "le havre ac": "le havre",
+    "fc lorient": "lorient",
+    "fc metz": "metz",
+    "fc nantes": "nantes",
+    "toulouse fc": "toulouse",
 }
 
 
@@ -870,7 +902,10 @@ def analyze_event(
 
     model = estimate_match_probability(history, home, away, kickoff)
     if model is None:
-        return None, "sem_modelo"
+        known = set(history["home"]) | set(history["away"])
+        if home not in known or away not in known:
+            return None, "time_sem_historico"      # nome não casou com o CSV (ajustar ALIASES)
+        return None, "amostra_insuficiente"        # time existe, mas com poucos jogos em casa/fora
 
     odds = extract_totals_odds(event)
     best, reason = select_opportunity(model, odds, check_books=True)
@@ -953,8 +988,11 @@ def scan_tomorrow(odds_api_key: str) -> tuple[pd.DataFrame, int, dict]:
                 continue
 
             for raw_name in (event.get("home_team", ""), event.get("away_team", "")):
-                if normalize_team(raw_name) not in known_teams:
-                    unmatched.add(f"{raw_name} ({league['name']})")
+                norm = normalize_team(raw_name)
+                if norm not in known_teams:
+                    close = difflib.get_close_matches(norm, sorted(known_teams), n=1, cutoff=0.6)
+                    hint = f' → ALIASES["{norm}"] = "{close[0]}"?' if close else f' (nome normalizado: "{norm}")'
+                    unmatched.add(f"{raw_name} ({league['name']}){hint}")
 
             try:
                 row, reason = analyze_event(
@@ -971,7 +1009,7 @@ def scan_tomorrow(odds_api_key: str) -> tuple[pd.DataFrame, int, dict]:
                 rejections[reason] += 1
 
     if unmatched:
-        print("\n[Times sem correspondência no histórico — ajuste ALIASES]")
+        print("\n[Times sem correspondência no histórico — ajuste ALIASES (a chave é o nome normalizado)]")
         for item in sorted(unmatched):
             print(f"  - {item}")
 
