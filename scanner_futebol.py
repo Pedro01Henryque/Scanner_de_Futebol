@@ -1,7 +1,8 @@
 """
-SCANNER +EV FUTEBOL 2.1
+SCANNER +EV FUTEBOL 2.2
 Modelo híbrido: Poisson (com correção Dixon-Coles) + frequências históricas
 (janelas de 10 e 20 jogos), AGORA combinado com a probabilidade do mercado.
+
 """
 
 from __future__ import annotations
@@ -67,12 +68,14 @@ LEAGUES = [
         "odds_key": "soccer_brazil_campeonato",
         "csv_urls": ["https://www.football-data.co.uk/new/BRA.csv"],
         "format": "new",
+        "calendar_year": True,   # temporada = ano-calendário
     },
     {
         "name": "MLS (EUA)",
         "odds_key": "soccer_usa_mls",
         "csv_urls": ["https://www.football-data.co.uk/new/USA.csv"],
         "format": "new",
+        "calendar_year": True,
     },
     {
         "name": "Premier League",
@@ -116,6 +119,24 @@ LEAGUES = [
         "csv_urls": [
             "https://www.football-data.co.uk/mmz4281/2526/F1.csv",
             "https://www.football-data.co.uk/mmz4281/2627/F1.csv",
+        ],
+        "format": "old",
+    },
+    {
+        "name": "Süper Lig (Turquia)",
+        "odds_key": "soccer_turkey_super_league",
+        "csv_urls": [
+            "https://www.football-data.co.uk/mmz4281/2526/T1.csv",
+            "https://www.football-data.co.uk/mmz4281/2627/T1.csv",
+        ],
+        "format": "old",
+    },
+    {
+        "name": "Primeira Liga (Portugal)",
+        "odds_key": "soccer_portugal_primeira_liga",
+        "csv_urls": [
+            "https://www.football-data.co.uk/mmz4281/2526/P1.csv",
+            "https://www.football-data.co.uk/mmz4281/2627/P1.csv",
         ],
         "format": "old",
     },
@@ -197,6 +218,50 @@ ALIASES = {
     "rc lens": "lens",
     "losc lille": "lille",
     "ogc nice": "nice",
+    # Turquia (nomes do football-data.co.uk). Clubes recém-promovidos podem precisar de ajuste:
+    # confira o log "Times sem correspondência".
+    "istanbul basaksehir": "buyuksehyr",
+    "basaksehir": "buyuksehyr",
+    "caykur rizespor": "rizespor",
+    "gaziantep fk": "gaziantep",
+    "bodrum fk": "bodrum",
+    "fenerbahce sk": "fenerbahce",
+    "besiktas jk": "besiktas",
+    "eyupspor": "eyupspor",
+    "genclerbirligi sk": "genclerbirligi",
+    "adana demirspor": "adana demirspor",
+    "corum belediyespor": "corum",
+    "amed sk": "amed",
+    # Portugal
+    "sporting cp": "sp lisbon",
+    "sporting lisbon": "sp lisbon",
+    "sporting clube de portugal": "sp lisbon",
+    "sl benfica": "benfica",
+    "fc porto": "porto",
+    "sc braga": "sp braga",
+    "sporting braga": "sp braga",
+    "vitoria sc": "guimaraes",
+    "vitoria guimaraes": "guimaraes",
+    "vitoria de guimaraes": "guimaraes",
+    "fc famalicao": "famalicao",
+    "casa pia ac": "casa pia",
+    "rio ave fc": "rio ave",
+    "moreirense fc": "moreirense",
+    "gd estoril praia": "estoril",
+    "estoril praia": "estoril",
+    "gil vicente fc": "gil vicente",
+    "fc arouca": "arouca",
+    "cd santa clara": "santa clara",
+    "cd nacional": "nacional",
+    "estrela da amadora": "estrela",
+    "estrela amadora": "estrela",
+    "cf estrela da amadora": "estrela",
+    "avs futebol sad": "avs",
+    "fc alverca": "alverca",
+    "cd tondela": "tondela",
+    "boavista fc": "boavista",
+    "fc farense": "farense",
+    "sc farense": "farense",
 }
 
 
@@ -208,10 +273,15 @@ class OddsAuthError(RuntimeError):
     """Chave inválida ou sem permissão na The Odds API (aborta o scan)."""
 
 
+TRANSLIT = str.maketrans({"ı": "i", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "ß": "ss", "æ": "ae", "œ": "oe"})
+
+
 def normalize_team(name: Any) -> str:
-    value = unicodedata.normalize("NFKD", str(name))
+    value = str(name).lower().translate(TRANSLIT)
+    value = unicodedata.normalize("NFKD", value)
     value = "".join(c for c in value if not unicodedata.combining(c))
-    value = re.sub(r"[^a-z0-9\s'-]", "", value.lower()).strip()
+    value = re.sub(r"[^a-z0-9\s'-]", "", value).strip()
+    value = re.sub(r"\s+", " ", value)
     return ALIASES.get(value, value)
 
 
@@ -702,10 +772,93 @@ def select_opportunity(
 # ANÁLISE DE EVENTOS E SCANNER
 # =============================================================================
 
+HISTORY_WINDOWS = (10, 20)
+
+
+def season_start(kickoff: datetime, calendar_year: bool) -> pd.Timestamp:
+    """Início da temporada atual: 1º de janeiro (BR/MLS) ou 1º de julho (ligas europeias)."""
+    k = kickoff.astimezone(timezone.utc)
+    if calendar_year:
+        return pd.Timestamp(year=k.year, month=1, day=1, tz="UTC")
+    year = k.year if k.month >= 7 else k.year - 1
+    return pd.Timestamp(year=year, month=7, day=1, tz="UTC")
+
+
+def team_season_history(
+    history: pd.DataFrame,
+    team: str,
+    kickoff: datetime,
+    calendar_year: bool,
+    window: int,
+) -> Optional[dict]:
+    """Últimos `window` jogos do time (casa + fora) dentro da temporada atual, antes do jogo."""
+    mask = (
+        ((history["home"] == team) | (history["away"] == team))
+        & (history["date"] < pd.Timestamp(kickoff))
+        & (history["date"] >= season_start(kickoff, calendar_year))
+    )
+    games = history[mask].tail(window)
+    if games.empty:
+        return None
+    is_home = games["home"] == team
+    goals_for = games["home_goals"].where(is_home, games["away_goals"])
+    goals_against = games["away_goals"].where(is_home, games["home_goals"])
+    form = "".join(
+        "V" if gf > ga else "E" if gf == ga else "D"
+        for gf, ga in zip(goals_for, goals_against)
+    )
+    return {
+        "n": len(games),
+        "over_rate": float(games["over25"].mean()),
+        "gf": float(goals_for.mean()),
+        "ga": float(goals_against.mean()),
+        "form": form,
+    }
+
+
+def season_history_fields(
+    history: pd.DataFrame,
+    team: str,
+    side: str,
+    kickoff: datetime,
+    calendar_year: bool,
+) -> dict:
+    fields: dict = {}
+    for window in HISTORY_WINDOWS:
+        info = team_season_history(history, team, kickoff, calendar_year, window)
+        fields[f"{side}_n_{window}"] = info["n"] if info else 0
+        fields[f"{side}_over_{window}"] = info["over_rate"] if info else float("nan")
+        fields[f"{side}_gf_{window}"] = info["gf"] if info else float("nan")
+        fields[f"{side}_ga_{window}"] = info["ga"] if info else float("nan")
+        fields[f"{side}_form_{window}"] = info["form"] if info else ""
+    return fields
+
+
+def format_history_block(row: Any) -> str:
+    """Linhas do Telegram com o histórico (últimos 10 e 20 jogos da temporada atual)."""
+    lines = []
+    for side in ("home", "away"):
+        name = html.escape(str(row[side]))
+        for window in HISTORY_WINDOWS:
+            n = row.get(f"{side}_n_{window}", 0)
+            if n is None or pd.isna(n) or int(n) == 0:
+                continue
+            n = int(n)
+            sample = f" ({n}j)" if n < window else ""
+            lines.append(
+                f"📈 {name} · últ.{window}{sample}: "
+                f"Over {row[f'{side}_over_{window}']:.0%} | "
+                f"{row[f'{side}_gf_{window}']:.1f}x{row[f'{side}_ga_{window}']:.1f} gols | "
+                f"<code>{row[f'{side}_form_{window}']}</code>"
+            )
+    return ("\n" + "\n".join(lines)) if lines else ""
+
+
 def analyze_event(
     event: dict,
     league_name: str,
     history: pd.DataFrame,
+    calendar_year: bool = False,
 ) -> tuple[Optional[dict], str]:
     home_raw = event.get("home_team", "")
     away_raw = event.get("away_team", "")
@@ -724,7 +877,7 @@ def analyze_event(
     if best is None:
         return None, reason
 
-    return {
+    row = {
         "league": league_name,
         "kickoff_brt": kickoff_brt.strftime("%d/%m %H:%M"),
         "home": home_raw,
@@ -751,7 +904,10 @@ def analyze_event(
         "divergence_10_20_pp": model["divergence_10_20_pp"],
         "confidence_index": model["confidence_index"],
         "paired_bookmakers": odds["bookmakers_paired"],
-    }, "ok"
+    }
+    row.update(season_history_fields(history, home, "home", kickoff, calendar_year))
+    row.update(season_history_fields(history, away, "away", kickoff, calendar_year))
+    return row, "ok"
 
 
 def scan_tomorrow(odds_api_key: str) -> tuple[pd.DataFrame, int, dict]:
@@ -801,7 +957,9 @@ def scan_tomorrow(odds_api_key: str) -> tuple[pd.DataFrame, int, dict]:
                     unmatched.add(f"{raw_name} ({league['name']})")
 
             try:
-                row, reason = analyze_event(event, league["name"], history)
+                row, reason = analyze_event(
+                    event, league["name"], history, league.get("calendar_year", False)
+                )
             except Exception as exc:
                 print(f"  Erro em {event.get('home_team')} x {event.get('away_team')}: {exc}")
                 rejections["erro"] += 1
@@ -1071,7 +1229,7 @@ def build_telegram_message(
     diagnostics: Optional[dict] = None,
 ) -> str:
     header = (
-        f"⚽ <b>SCANNER +EV 2.1 — {target_date}</b>\n"
+        f"⚽ <b>SCANNER +EV 2.2 — {target_date}</b>\n"
         f"<i>{len(df)} oportunidade(s) filtrada(s) de {total_events} evento(s) retornado(s)</i>"
     )
     blocks = [header]
@@ -1097,7 +1255,14 @@ def build_telegram_message(
                 f"Consistência: {row['confidence_index']:.0f}/100 | "
                 f"Div. 10/20: {row['divergence_10_20_pp']:.1f} p.p. | "
                 f"Casas: {row['paired_bookmakers']}"
+                + format_history_block(row)
             )
+
+    if not df.empty:
+        blocks.append(
+            "📈 <i>Histórico: temporada atual, jogos em casa e fora. Forma V/E/D com o jogo "
+            "mais recente à direita. Over = 3+ gols.</i>"
+        )
 
     if diagnostics:
         rejections = diagnostics.get("rejections") or {}
@@ -1125,16 +1290,16 @@ def main() -> None:
     if os.getenv("RUN_BACKTEST", "false").lower() == "true":
         summary, bets = run_backtests()
         if not summary.empty:
-            summary.to_csv("backtest_scanner_v2_1.csv", index=False)
+            summary.to_csv("backtest_scanner_v2_2.csv", index=False)
             if not bets.empty:
-                bets.to_csv("backtest_scanner_v2_1_apostas.csv", index=False)
+                bets.to_csv("backtest_scanner_v2_2_apostas.csv", index=False)
             print_backtest_report(summary, bets)
 
     _, _, target_date = tomorrow_window_brt()
     df, total_events, diagnostics = scan_tomorrow(odds_key)
 
     if not df.empty:
-        df.to_csv("scanner_v2_1_oportunidades.csv", index=False)
+        df.to_csv("scanner_v2_2_oportunidades.csv", index=False)
 
     message = build_telegram_message(df, total_events, target_date, diagnostics)
 
