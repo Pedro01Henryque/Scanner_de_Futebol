@@ -1,17 +1,7 @@
 """
 SCANNER +EV FUTEBOL 2.0
 Modelo híbrido: Poisson + frequências históricas (janelas de 10 e 20 jogos).
-Mantém The Odds API, Football-Data CSV, Gemini opcional e Telegram.
-
-Dependências:
-    pip install pandas requests google-genai
-
-Secrets/variáveis de ambiente:
-    ODDS_API_KEY
-    TELEGRAM_BOT_TOKEN
-    TELEGRAM_CHAT_ID
-    GEMINI_API_KEY (opcional)
-    RUN_BACKTEST=true (opcional; executa avaliação histórica)
+Mantém The Odds API, Football-Data CSV (25/26 + 26/27), Gemini opcional e Telegram.
 """
 
 from __future__ import annotations
@@ -46,79 +36,117 @@ GEMINI_MODEL = "gemini-2.5-flash"
 MIN_EV = 0.02                 # EV mínimo de +2%
 MIN_EDGE_PP = 0.02            # vantagem mínima de 2 p.p. sobre prob. sem margem do mercado
 MIN_SAMPLE_10 = 6
-MIN_SAMPLE_20 = 8
+MIN_SAMPLE_20 = 10
 PRIOR_MATCHES = 5.0           # regularização das médias para a média da liga
 WEIGHT_RECENT_10 = 0.60
 WEIGHT_WINDOW_20 = 0.40
 WEIGHT_POISSON = 0.65
 WEIGHT_EMPIRICAL = 0.35
-MAX_GOALS = 12
 MAX_BACKTEST_MATCHES = 250
 
-# Os CSVs precisam conter resultados já disputados. O código filtra partidas
-# anteriores ao horário de início para evitar vazamento de informação.
 LEAGUES = [
     {
         "name": "Brasileirão Série A",
         "odds_key": "soccer_brazil_campeonato",
-        "csv_url": "https://www.football-data.co.uk/new/BRA.csv",
+        "csv_urls": ["https://www.football-data.co.uk/new/BRA.csv"],
         "format": "new",
     },
     {
         "name": "MLS (EUA)",
         "odds_key": "soccer_usa_mls",
-        "csv_url": "https://www.football-data.co.uk/new/USA.csv",
+        "csv_urls": ["https://www.football-data.co.uk/new/USA.csv"],
         "format": "new",
     },
     {
         "name": "Premier League",
         "odds_key": "soccer_epl",
-        "csv_url": "https://www.football-data.co.uk/mmz4281/2627/E0.csv",
+        "csv_urls": [
+            "https://www.football-data.co.uk/mmz4281/2526/E0.csv",
+            "https://www.football-data.co.uk/mmz4281/2627/E0.csv",
+        ],
         "format": "old",
     },
     {
         "name": "La Liga",
         "odds_key": "soccer_spain_la_liga",
-        "csv_url": "https://www.football-data.co.uk/mmz4281/2627/SP1.csv",
+        "csv_urls": [
+            "https://www.football-data.co.uk/mmz4281/2526/SP1.csv",
+            "https://www.football-data.co.uk/mmz4281/2627/SP1.csv",
+        ],
         "format": "old",
     },
     {
         "name": "Serie A (Itália)",
         "odds_key": "soccer_italy_serie_a",
-        "csv_url": "https://www.football-data.co.uk/mmz4281/2627/I1.csv",
+        "csv_urls": [
+            "https://www.football-data.co.uk/mmz4281/2526/I1.csv",
+            "https://www.football-data.co.uk/mmz4281/2627/I1.csv",
+        ],
         "format": "old",
     },
     {
         "name": "Bundesliga",
         "odds_key": "soccer_germany_bundesliga",
-        "csv_url": "https://www.football-data.co.uk/mmz4281/2627/D1.csv",
+        "csv_urls": [
+            "https://www.football-data.co.uk/mmz4281/2526/D1.csv",
+            "https://www.football-data.co.uk/mmz4281/2627/D1.csv",
+        ],
         "format": "old",
     },
     {
         "name": "Ligue 1 (França)",
         "odds_key": "soccer_france_ligue_one",
-        "csv_url": "https://www.football-data.co.uk/mmz4281/2627/F1.csv",
+        "csv_urls": [
+            "https://www.football-data.co.uk/mmz4281/2526/F1.csv",
+            "https://www.football-data.co.uk/mmz4281/2627/F1.csv",
+        ],
         "format": "old",
     },
     {
         "name": "UEFA Champions League",
         "odds_key": "soccer_uefa_champs_league",
-        "csv_url": None,  # Sem CSV histórico configurado: não estimar probabilidades.
+        "csv_urls": [],  # Sem CSV histórico configurado: não estimar probabilidades.
         "format": None,
     },
 ]
 
 ALIASES = {
+    # Brasil
     "atletico mineiro": "atletico-mg",
     "athletico paranaense": "athletico-pr",
     "red bull bragantino": "bragantino",
     "vasco da gama": "vasco",
+    # MLS (EUA)
     "inter miami cf": "inter miami",
+    "los angeles fc": "los angeles fc",
+    "la galaxy": "los angeles galaxy",
+    "new york city fc": "new york city",
+    "new york red bulls": "new york red bulls",
     "atlanta united fc": "atlanta utd",
     "orlando city sc": "orlando city",
+    "columbus crew": "columbus crew",
     "fc cincinnati": "cincinnati",
+    "seattle sounders fc": "seattle sounders",
+    "minnesota united fc": "minnesota united",
+    "real salt lake": "real salt lake",
     "houston dynamo fc": "houston dynamo",
+    "vancouver whitecaps fc": "vancouver whitecaps",
+    "charlotte fc": "charlotte",
+    "cf montreal": "montreal",
+    "toronto fc": "toronto fc",
+    "philadelphia union": "philadelphia union",
+    "dc united": "dc united",
+    "chicago fire fc": "chicago fire",
+    "new england revolution": "new england revolution",
+    "nashville sc": "nashville sc",
+    "sporting kansas city": "sporting kansas city",
+    "st louis city sc": "st. louis city",
+    "colorado rapids": "colorado rapids",
+    "fc dallas": "fc dallas",
+    "austin fc": "austin fc",
+    "portland timbers": "portland timbers",
     "san jose earthquakes": "san jose earthquakes",
+    # Inglaterra
     "manchester united": "man united",
     "manchester city": "man city",
     "nottingham forest": "nott'm forest",
@@ -127,19 +155,33 @@ ALIASES = {
     "west ham united": "west ham",
     "wolverhampton wanderers": "wolves",
     "brighton and hove albion": "brighton",
+    "leicester city": "leicester",
+    "ipswich town": "ipswich",
+    # Espanha
     "atletico madrid": "ath madrid",
     "athletic bilbao": "ath bilbao",
     "real betis": "betis",
     "real sociedad": "sociedad",
     "celta vigo": "celta",
+    "rayo vallecano": "vallecano",
+    "deportivo alaves": "alaves",
+    # Itália
     "inter milan": "inter",
     "ac milan": "milan",
     "as roma": "roma",
     "ss lazio": "lazio",
+    "hellas verona": "verona",
+    # Alemanha
     "bayern munich": "bayern munich",
     "borussia dortmund": "dortmund",
     "bayer leverkusen": "leverkusen",
+    "borussia monchengladbach": "m'gladbach",
     "eintracht frankfurt": "ein frankfurt",
+    "rb leipzig": "rb leipzig",
+    "vfb stuttgart": "stuttgart",
+    "sc freiburg": "freiburg",
+    "mainz 05": "mainz",
+    # França
     "paris saint germain": "paris sg",
     "paris saint-germain": "paris sg",
     "olympique marseille": "marseille",
@@ -174,17 +216,11 @@ def tomorrow_window_brt() -> tuple[datetime, datetime, str]:
 
 
 def parse_match_date(series: pd.Series) -> pd.Series:
-    # Football-Data pode publicar datas como DD/MM/YY ou ISO.
-    parsed = pd.to_datetime(series, errors="coerce", dayfirst=True, utc=True)
-    return parsed
+    return pd.to_datetime(series, errors="coerce", dayfirst=True, utc=True)
 
 
-def load_league_csv(url: str, fmt: str) -> pd.DataFrame:
-    try:
-        raw = pd.read_csv(url, on_bad_lines="skip")
-    except Exception as exc:
-        raise RuntimeError(f"Falha ao baixar CSV {url}: {exc}") from exc
-
+def load_league_csvs(urls: list[str], fmt: str) -> pd.DataFrame:
+    frames = []
     if fmt == "new":
         mapping = {
             "Date": "date", "Home": "home", "Away": "away",
@@ -196,11 +232,25 @@ def load_league_csv(url: str, fmt: str) -> pd.DataFrame:
             "FTHG": "home_goals", "FTAG": "away_goals",
         }
 
-    missing = [col for col in mapping if col not in raw.columns]
-    if missing:
-        raise ValueError(f"CSV {url} sem colunas esperadas: {missing}")
+    for url in urls:
+        try:
+            raw = pd.read_csv(url, on_bad_lines="skip")
+        except Exception as exc:
+            print(f"  [Aviso] Falha ao baixar CSV {url}: {exc}")
+            continue
 
-    df = raw[list(mapping)].rename(columns=mapping).copy()
+        missing = [col for col in mapping if col not in raw.columns]
+        if missing:
+            print(f"  [Aviso] CSV {url} sem colunas esperadas: {missing}")
+            continue
+
+        df_part = raw[list(mapping)].rename(columns=mapping).copy()
+        frames.append(df_part)
+
+    if not frames:
+        raise RuntimeError(f"Nenhum CSV disponível para {urls}")
+
+    df = pd.concat(frames, ignore_index=True)
     df["date"] = parse_match_date(df["date"])
     df["home_goals"] = pd.to_numeric(df["home_goals"], errors="coerce")
     df["away_goals"] = pd.to_numeric(df["away_goals"], errors="coerce")
@@ -211,6 +261,7 @@ def load_league_csv(url: str, fmt: str) -> pd.DataFrame:
     df["away_goals"] = df["away_goals"].astype(int)
     df["total_goals"] = df["home_goals"] + df["away_goals"]
     df["over25"] = (df["total_goals"] >= 3).astype(int)
+    df = df.drop_duplicates(subset=["date", "home", "away"])
     return df.sort_values("date").reset_index(drop=True)
 
 
@@ -232,15 +283,18 @@ def fetch_odds(api_key: str, league_key: str, start: datetime, end: datetime) ->
 
 
 # =============================================================================
-# ODDS: MELHOR PREÇO E PROBABILIDADE DE MERCADO SEM MARGEM
+# ODDS: MELHOR PREÇO, CASA E PROBABILIDADE DE MERCADO SEM MARGEM
 # =============================================================================
 
 def extract_totals_odds(event: dict) -> dict:
     best_over = None
+    best_over_bookie = None
     best_under = None
+    best_under_bookie = None
     paired_market_probs = []
 
     for bookmaker in event.get("bookmakers", []):
+        bookie_title = bookmaker.get("title", bookmaker.get("key", ""))
         book_over = None
         book_under = None
 
@@ -259,12 +313,15 @@ def extract_totals_odds(event: dict) -> dict:
                 name = str(outcome.get("name", "")).lower()
                 if name == "over":
                     book_over = price if book_over is None else max(book_over, price)
-                    best_over = price if best_over is None else max(best_over, price)
+                    if best_over is None or price > best_over:
+                        best_over = price
+                        best_over_bookie = bookie_title
                 elif name == "under":
                     book_under = price if book_under is None else max(book_under, price)
-                    best_under = price if best_under is None else max(best_under, price)
+                    if best_under is None or price > best_under:
+                        best_under = price
+                        best_under_bookie = bookie_title
 
-        # Remove a margem usando os dois lados da mesma casa.
         if book_over and book_under:
             inv_over = 1 / book_over
             inv_under = 1 / book_under
@@ -285,7 +342,9 @@ def extract_totals_odds(event: dict) -> dict:
 
     return {
         "odd_over": best_over,
+        "bookie_over": best_over_bookie,
         "odd_under": best_under,
+        "bookie_under": best_under_bookie,
         "market_over_novig": market_over,
         "market_under_novig": market_under,
         "bookmakers_paired": len(paired_market_probs),
@@ -315,7 +374,7 @@ def poisson_pmf(k: int, lam: float) -> float:
 
 
 def poisson_total_under25(lambda_home: float, lambda_away: float) -> float:
-    # P(total gols <= 2), assumindo gols independentes condicionalmente às lambdas.
+    # P(total gols <= 2) = soma de P(H=i) * P(A=j) para i + j <= 2
     probability = 0.0
     for home_goals in range(3):
         for away_goals in range(3 - home_goals):
@@ -330,8 +389,8 @@ def league_baselines(history: pd.DataFrame) -> dict:
     if history.empty:
         raise ValueError("Histórico vazio.")
     return {
-        "home_goals": float(history["home_goals"].mean()),
-        "away_goals": float(history["away_goals"].mean()),
+        "home_goals": max(0.5, float(history["home_goals"].mean())),
+        "away_goals": max(0.5, float(history["away_goals"].mean())),
         "over_rate": float(history["over25"].mean()),
     }
 
@@ -356,7 +415,6 @@ def get_team_window_stats(
     if n_home < min_required or n_away < min_required:
         return None
 
-    # Médias de gols regularizadas em direção à média da liga.
     home_scored = shrink_mean(
         float(home_matches["home_goals"].mean()), n_home, baselines["home_goals"]
     )
@@ -388,9 +446,9 @@ def get_team_window_stats(
         away_over_rate=away_over,
     )
 
-    # Lambdas: ataque do time + gols cedidos pelo adversário no contexto correspondente.
-    lambda_home = max(0.05, (home_scored + away_conceded) / 2)
-    lambda_away = max(0.05, (away_scored + home_conceded) / 2)
+    # Modelo multiplicativo de forças relativas à média da liga (Dixon-Coles base)
+    lambda_home = max(0.05, (home_scored * away_conceded) / baselines["home_goals"])
+    lambda_away = max(0.05, (away_scored * home_conceded) / baselines["away_goals"])
     return stats, lambda_home, lambda_away
 
 
@@ -400,7 +458,6 @@ def estimate_window(
     away_team: str,
     window: int,
 ) -> Optional[dict]:
-    # Baseline calculada somente com partidas anteriores ao evento.
     if len(history) < 20:
         return None
     baselines = league_baselines(history)
@@ -414,7 +471,6 @@ def estimate_window(
     p_under_poisson = poisson_total_under25(lambda_home, lambda_away)
     p_over_poisson = 1 - p_under_poisson
 
-    # Frequência empírica combinada do mandante em casa e visitante fora.
     p_over_empirical = (stats.home_over_rate + stats.away_over_rate) / 2
     p_over = (
         WEIGHT_POISSON * p_over_poisson
@@ -440,7 +496,6 @@ def estimate_match_probability(
     away_team: str,
     kickoff: datetime,
 ) -> Optional[dict]:
-    # Proteção contra data leakage: somente partidas anteriores ao kickoff.
     history = all_history[all_history["date"] < pd.Timestamp(kickoff)].copy()
     if len(history) < 30:
         return None
@@ -471,7 +526,6 @@ def estimate_match_probability(
     n_away = min(result10["n_away"], result20["n_away"])
     divergence = abs(result10["p_over"] - result20["p_over"])
 
-    # Índice informativo, não é probabilidade de acerto nem substitui calibração.
     sample_score = min(1.0, min(n_home, n_away) / 15)
     agreement_score = max(0.0, 1 - divergence)
     confidence_index = round(100 * sample_score * agreement_score, 1)
@@ -517,9 +571,9 @@ def analyze_event(
     odds = extract_totals_odds(event)
     candidates = []
 
-    for market, probability_key, odd_key, market_prob_key in [
-        ("Over 2.5", "p_over", "odd_over", "market_over_novig"),
-        ("Under 2.5", "p_under", "odd_under", "market_under_novig"),
+    for market, probability_key, odd_key, bookie_key, market_prob_key in [
+        ("Over 2.5", "p_over", "odd_over", "bookie_over", "market_over_novig"),
+        ("Under 2.5", "p_under", "odd_under", "bookie_under", "market_under_novig"),
     ]:
         probability = model[probability_key]
         odd = odds[odd_key]
@@ -532,20 +586,25 @@ def analyze_event(
         edge_pp = probability - market_probability
         fair_odd = 1 / probability if probability > 0 else None
 
+        # Quarter-Kelly com teto de 2.0% da banca para gestão de risco
+        kelly_full = ev / (odd - 1) if odd > 1 else 0.0
+        quarter_kelly_pct = min(2.0, max(0.0, kelly_full * 0.25 * 100))
+
         candidates.append({
             "market": market,
             "probability": probability,
             "odd": odd,
+            "bookie": odds[bookie_key] or "Mercado",
             "fair_odd": fair_odd,
             "ev": ev,
             "edge_pp": edge_pp,
             "market_probability": market_probability,
+            "quarter_kelly_pct": quarter_kelly_pct,
         })
 
     if not candidates:
         return None
 
-    # Seleciona o maior EV; não confunde diferença de probabilidade com EV.
     best = max(candidates, key=lambda x: x["ev"])
     if best["ev"] < MIN_EV or best["edge_pp"] < MIN_EDGE_PP:
         return None
@@ -558,11 +617,13 @@ def analyze_event(
         "fixture": f"{home_raw} x {away_raw}",
         "market": best["market"],
         "odd": best["odd"],
+        "bookie": best["bookie"],
         "model_probability": best["probability"],
         "market_probability_novig": best["market_probability"],
         "fair_odd": best["fair_odd"],
         "edge_pp": best["edge_pp"] * 100,
         "ev_pct": best["ev"] * 100,
+        "quarter_kelly_pct": best["quarter_kelly_pct"],
         "lambda_home": model["lambda_home"],
         "lambda_away": model["lambda_away"],
         "projected_goals": model["total_lambda"],
@@ -588,12 +649,12 @@ def scan_tomorrow(odds_api_key: str) -> tuple[pd.DataFrame, int]:
         if not events:
             continue
 
-        if not league["csv_url"]:
-            print("  Sem histórico configurado; eventos ignorados para não inventar probabilidade.")
+        if not league["csv_urls"]:
+            print("  Sem histórico configurado; eventos ignorados.")
             continue
 
         try:
-            history = load_league_csv(league["csv_url"], league["format"])
+            history = load_league_csvs(league["csv_urls"], league["format"])
         except Exception as exc:
             print(f"  Histórico indisponível: {exc}")
             continue
@@ -624,15 +685,10 @@ def scan_tomorrow(odds_api_key: str) -> tuple[pd.DataFrame, int]:
 # =============================================================================
 
 def backtest_league(history: pd.DataFrame, league_name: str) -> dict:
-    """
-    Avalia probabilidades em partidas passadas:
-    para cada partida, treina somente com jogos anteriores àquela partida.
-    O backtest mede previsão probabilística; não aplica seleção por odds.
-    """
     data = history.sort_values("date").tail(MAX_BACKTEST_MATCHES).reset_index(drop=True)
     predictions = []
 
-    for idx, match in data.iterrows():
+    for _, match in data.iterrows():
         prior = history[history["date"] < match["date"]].copy()
         if len(prior) < 40:
             continue
@@ -675,10 +731,10 @@ def backtest_league(history: pd.DataFrame, league_name: str) -> dict:
 def run_backtests() -> pd.DataFrame:
     results = []
     for league in LEAGUES:
-        if not league["csv_url"]:
+        if not league["csv_urls"]:
             continue
         try:
-            history = load_league_csv(league["csv_url"], league["format"])
+            history = load_league_csvs(league["csv_urls"], league["format"])
             results.append(backtest_league(history, league["name"]))
         except Exception as exc:
             print(f"[Backtest] {league['name']}: {exc}")
@@ -732,7 +788,7 @@ Você é um revisor de um relatório estatístico de futebol.
 Não invente informações, escalações, notícias ou estatísticas externas.
 Não trate EV estimado como lucro garantido.
 Aponte divergências e limitações da amostra. Não recomende aumentar apostas.
-Analise os dados abaixo e escreva observações curtas em português.
+Escreva em texto simples com tópicos iniciados por "• " em português, sem usar asteriscos (**) ou cerquilhas (#).
 
 {view}
 """
@@ -758,16 +814,17 @@ def build_telegram_message(df: pd.DataFrame, total_events: int, target_date: str
         blocks.append(
             f"🏟️ <b>{html.escape(row['fixture'])}</b>\n"
             f"🏆 {html.escape(row['league'])} • ⏰ <code>{row['kickoff_brt']}</code>\n"
-            f"🎯 {html.escape(row['market'])} @ <b>{row['odd']:.2f}</b>\n"
+            f"🎯 {html.escape(row['market'])} @ <b>{row['odd']:.2f}</b> ({html.escape(row['bookie'])})\n"
             f"📊 Prob. modelo: <b>{row['model_probability']:.1%}</b> | "
             f"Mercado s/margem: {row['market_probability_novig']:.1%}\n"
             f"💹 EV: <b>{row['ev_pct']:+.1f}%</b> | "
             f"Edge: {row['edge_pp']:+.1f} p.p. | Odd justa: {row['fair_odd']:.2f}\n"
             f"⚽ Gols projetados: {row['projected_goals']:.2f} "
-            f"({row['lambda_home']:.2f} x {row['lambda_away']:.2f})\n"
+            f"({row['lambda_home']:.2f} x {row['lambda_away']:.2f}) | "
+            f"Kelly 1/4: <b>{row['quarter_kelly_pct']:.2f}%</b>\n"
             f"🧪 Amostra: {row['sample_home']} casa / {row['sample_away']} fora | "
-            f"Índice de consistência: {row['confidence_index']:.0f}/100 | "
-            f"Divergência 10/20: {row['divergence_10_20_pp']:.1f} p.p."
+            f"Consistência: {row['confidence_index']:.0f}/100 | "
+            f"Div. 10/20: {row['divergence_10_20_pp']:.1f} p.p."
         )
     return "\n\n".join(blocks)
 
@@ -788,7 +845,7 @@ def main() -> None:
             print("\n=== BACKTEST ===")
             print(bt.to_string(index=False))
 
-    start, end, target_date = tomorrow_window_brt()
+    _, _, target_date = tomorrow_window_brt()
     df, total_events = scan_tomorrow(odds_key)
 
     if not df.empty:
